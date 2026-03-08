@@ -1,0 +1,258 @@
+{
+  "name": "AI Research Assistant",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "research-topic",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "ra-0006-4000-8000-000000000001",
+      "name": "Webhook - Research Request",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse research request\nconst body = $input.first().json.body || $input.first().json;\n\nreturn [{\n  json: {\n    topic: body.topic || body.query || 'General Research',\n    keywords: body.keywords || [],\n    maxResults: body.max_results || 10,\n    dateRange: body.date_range || 'last_year',\n    researchId: `RES-${Date.now().toString(36).toUpperCase()}`,\n    requestedAt: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "ra-0006-4000-8000-000000000002",
+      "name": "Parse Research Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 400]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.semanticscholar.org/graph/v1/paper/search",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "query",
+              "value": "={{ $json.topic }}"
+            },
+            {
+              "name": "limit",
+              "value": "={{ $json.maxResults }}"
+            },
+            {
+              "name": "fields",
+              "value": "title,abstract,authors,year,citationCount,url,publicationDate"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "ra-0006-4000-8000-000000000003",
+      "name": "Search Academic Papers",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Process search results\nconst response = $input.first().json;\nconst papers = response.data || response.results || [];\nconst topic = $('Parse Research Request').first().json.topic;\n\nconst processedPapers = papers.map((paper, idx) => ({\n  title: paper.title || 'Untitled',\n  abstract: paper.abstract || 'No abstract available',\n  authors: (paper.authors || []).map(a => a.name || a).join(', '),\n  year: paper.year || 'Unknown',\n  citations: paper.citationCount || 0,\n  url: paper.url || '',\n  publicationDate: paper.publicationDate || ''\n}));\n\n// Sort by citations\nprocessedPapers.sort((a, b) => b.citations - a.citations);\n\nreturn [{\n  json: {\n    topic,\n    paperCount: processedPapers.length,\n    papers: processedPapers,\n    topPapers: processedPapers.slice(0, 5),\n    allAbstracts: processedPapers.map(p => `Title: ${p.title}\\nAbstract: ${p.abstract}`).join('\\n\\n---\\n\\n')\n  }\n}];"
+      },
+      "id": "ra-0006-4000-8000-000000000004",
+      "name": "Process Papers",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 400]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "create",
+        "model": "gpt-4",
+        "messages": {
+          "values": [
+            {
+              "content": "=You are a research analyst. Synthesize these academic papers into a comprehensive research summary.\n\nResearch Topic: {{ $json.topic }}\nNumber of Papers Found: {{ $json.paperCount }}\n\nPapers:\n{{ $json.allAbstracts }}\n\nCreate a research summary with:\n1. **Executive Summary** (2-3 sentences overview)\n2. **Key Findings** (5-7 bullet points of the most important discoveries)\n3. **Common Themes** (patterns across all papers)\n4. **Gaps in Research** (what's missing or needs further study)\n5. **Practical Implications** (how this research can be applied)\n6. **Recommended Reading** (rank top 3 papers and why)\n\nFormat the output in clean Markdown. Be thorough but concise."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.4,
+          "maxTokens": 3000
+        }
+      },
+      "id": "ra-0006-4000-8000-000000000005",
+      "name": "AI Summarize Research",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.6,
+      "position": [880, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.notion.com/v1/pages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.NOTION_API_KEY }}"
+            },
+            {
+              "name": "Notion-Version",
+              "value": "2022-06-28"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"parent\": { \"database_id\": \"{{ $env.NOTION_RESEARCH_DB_ID }}\" },\n  \"icon\": { \"emoji\": \"🔬\" },\n  \"properties\": {\n    \"Topic\": { \"title\": [{ \"text\": { \"content\": \"{{ $('Parse Research Request').first().json.topic }}\" } }] },\n    \"Papers Found\": { \"number\": {{ $('Process Papers').first().json.paperCount }} },\n    \"Date\": { \"date\": { \"start\": \"{{ new Date().toISOString().split('T')[0] }}\" } },\n    \"Status\": { \"select\": { \"name\": \"Completed\" } }\n  },\n  \"children\": [\n    {\n      \"object\": \"block\",\n      \"type\": \"paragraph\",\n      \"paragraph\": { \"rich_text\": [{ \"text\": { \"content\": \"{{ ($json.message?.content || '').substring(0, 2000) }}\" } }] }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "ra-0006-4000-8000-000000000006",
+      "name": "Save to Notion",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1100, 400]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "url",
+          "value": "={{ $env.RESEARCH_LOG_SHEET_URL }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": "ResearchLog"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "researchId": "={{ $('Parse Research Request').first().json.researchId }}",
+            "topic": "={{ $('Parse Research Request').first().json.topic }}",
+            "papersFound": "={{ $('Process Papers').first().json.paperCount }}",
+            "date": "={{ new Date().toISOString() }}",
+            "status": "completed"
+          }
+        },
+        "options": {}
+      },
+      "id": "ra-0006-4000-8000-000000000007",
+      "name": "Log Research",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1100, 600]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\": \"success\", \"researchId\": \"{{ $('Parse Research Request').first().json.researchId }}\", \"topic\": \"{{ $('Parse Research Request').first().json.topic }}\", \"papersFound\": {{ $('Process Papers').first().json.paperCount }}, \"summary\": \"Research summary saved to Notion\"}",
+        "options": {}
+      },
+      "id": "ra-0006-4000-8000-000000000008",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1320, 400]
+    }
+  ],
+  "connections": {
+    "Webhook - Research Request": {
+      "main": [
+        [
+          {
+            "node": "Parse Research Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Research Request": {
+      "main": [
+        [
+          {
+            "node": "Search Academic Papers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Academic Papers": {
+      "main": [
+        [
+          {
+            "node": "Process Papers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Papers": {
+      "main": [
+        [
+          {
+            "node": "AI Summarize Research",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Summarize Research": {
+      "main": [
+        [
+          {
+            "node": "Save to Notion",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Research",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save to Notion": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "versionId": "1",
+  "meta": {
+    "instanceId": ""
+  },
+  "tags": [
+    { "name": "Research" },
+    { "name": "AI" },
+    { "name": "Academic" }
+  ],
+  "pinData": {}
+}
